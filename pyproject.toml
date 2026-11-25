@@ -1,0 +1,23 @@
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+
+[tool.ruff.lint.flake8-bugbear]
+# FastAPI's dependency-injection idiom puts Depends()/Query() in argument defaults.
+extend-immutable-calls = ["fastapi.Depends", "fastapi.Query", "app.deps.require"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+filterwarnings = ["ignore::DeprecationWarning:fastapi.testclient"]
+
+[tool.ruff.lint.per-file-ignores]
+# Regex tables, tool registries and labelled datasets read better as long lines.
+"app/agent/guardrails/injection.py" = ["E501"]
+"app/agent/llm.py" = ["E501"]
+"app/agent/tools.py" = ["E501"]
+"app/agent/runner.py" = ["E501"]
+"app/routers/agent.py" = ["E501"]
+"evals/*" = ["E501"]
