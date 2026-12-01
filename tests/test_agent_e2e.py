@@ -294,3 +294,21 @@ def test_scan_endpoint(client, org):
     assert ok["verdict"] == "allow"
     assert client.post(f"{API}/agent/scan", json={"text": "x"}).status_code == 401
     assert client.post(f"{API}/agent/scan", json={"text": "x", "source": "bogus"}, headers=h).status_code == 422
+
+
+def test_confirmed_partial_update_keeps_the_fields_the_model_did_not_set(client, org, make_project, override):
+    """Regression: the pending action used to store `name: null` for an unset field, so confirming a
+    description-only update tried to write NULL into projects.name and failed."""
+    p = make_project(org["owner"]["h"], "Atlas")
+    llm = ScriptedLLM(
+        LLMResponse(tool_calls=[ToolCall("c1", "list_projects", {})]),
+        LLMResponse(tool_calls=[ToolCall("c2", "update_project", {"project_id": p["id"], "description": "Q3 plan"})]),
+    )
+    override(get_llm, llm)
+    r = chat(client, org["owner"], "Add a description to Atlas")
+    assert r["status"] == "needs_confirmation"
+    token = r["pending_actions"][0]["confirmation_token"]
+    done = client.post(f"{API}/agent/confirm", json={"confirmation_token": token}, headers=org["owner"]["h"])
+    assert done.status_code == 200, done.text
+    got = client.get(f"{API}/projects/{p['id']}", headers=org["owner"]["h"]).json()
+    assert got["name"] == "Atlas" and got["description"] == "Q3 plan"

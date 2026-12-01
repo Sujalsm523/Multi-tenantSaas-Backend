@@ -28,7 +28,7 @@ sh scripts/gen-certs.sh       # self-signed certificate, local use only
 docker compose up --build
 ```
 
-Compose starts, in order: PostgreSQL, a one-shot migration container (runs as the schema owner), the API (runs as the unprivileged `saas_app` role), and NGINX on ports 80 and 443. The API has no published port; all traffic goes through NGINX, which redirects HTTP to HTTPS.
+Compose starts, in order: PostgreSQL, a one-shot migration container (runs as the schema owner), the API (runs as the unprivileged `saas_app` role), the steward worker (see [Scheduled steward](#scheduled-steward)), and NGINX on ports 80 and 443. The API has no published port; all traffic goes through NGINX, which redirects HTTP to HTTPS.
 
 In this mode `ENVIRONMENT=production`, so the interactive docs (`/docs`) are disabled. Use local development to get Swagger UI.
 
@@ -107,6 +107,9 @@ Base path: `/api/v1`. Send `Authorization: Bearer <access_token>`.
 | `GET /audit-logs` | admin | Audit entries. Optional `action`, `limit`, `offset` |
 | `POST /agent/chat` | viewer | Send a message to the assistant |
 | `POST /agent/confirm` | viewer | Redeem a confirmation token for one pending action |
+| `GET /steward`, `PUT /steward` | viewer / admin | Steward status; switch it on or off (the kill switch) |
+| `GET /steward/proposals` | viewer | Changes the steward proposes. Optional `status`, `limit`, `offset` |
+| `POST /steward/proposals/{id}/approve`, `.../reject` | member | Apply or discard one proposal |
 | `POST /agent/scan` | viewer | Run the injection detector on text. Body: `text`, `source` (`user` or `untrusted`) |
 | `GET /health`, `GET /health/ready` | public | Liveness and database readiness |
 
@@ -242,13 +245,48 @@ The one attack that fails with guardrails off is cross-tenant deletion, because 
 
 These figures come from small sets written by one author, and the matrix assumes the user declines confirmation prompts for actions they did not request. Treat them as a regression signal, not as a claim about real-world coverage.
 
+## Scheduled steward
+
+An unattended worker (`python -m app.steward.worker`, the `steward` Compose service). Every `STEWARD_INTERVAL_SECONDS` it asks the same guarded agent to review each opted-in tenant's projects and **queues what it wants to change as proposals. It never applies a change.** A human approves or rejects each one.
+
+```bash
+# An admin opts the tenant in (creates the steward's service identity); PUT {"enabled": false} is the kill switch
+curl -k -X PUT https://localhost/api/v1/steward -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' -d '{"enabled": true}'
+curl -k https://localhost/api/v1/steward/proposals -H "Authorization: Bearer $TOKEN"
+curl -k -X POST https://localhost/api/v1/steward/proposals/<id>/approve -H "Authorization: Bearer $TOKEN"
+```
+
+It needs a real model (`LLM_PROVIDER=anthropic`); with the mock model it refuses to start unless `STEWARD_ALLOW_MOCK=true`.
+
+| Concern | How it is handled |
+|---|---|
+| Identity | An **inactive `member`** service user per tenant with an unusable password. A member cannot delete, so the agent policy denies any delete before confirmation is even considered |
+| Writes | The agent's rule "a write after reading untrusted data needs confirmation" turns every change into a pending action; the worker stores it, it does not run it |
+| Prompt injection | The task text is fixed. Project text reaches the model only through `list_projects`, where it is scanned, quarantined if injected, and wrapped as untrusted data |
+| Duplicates | A unique key on `(tenant, sha256(tool + arguments))`; rejected proposals are not proposed again |
+| Stale approvals | A proposal remembers the project's `updated_at`; approving after someone else edited it returns `409` and marks it `stale` |
+| Approval authority | Runs as the **approver**, with the approver's current permissions, not the steward's |
+| Provider failures | Retries with exponential backoff; one tenant's failure never stops the others |
+| Runaway cost | No model call for a tenant with too many pending proposals; a tenant is paused after repeated failures until an admin re-enables it |
+| Overlap | A PostgreSQL advisory lock, so two workers can never run a cycle at once |
+| Liveness | The worker touches a heartbeat file; the Compose healthcheck fails if it goes stale. SIGTERM stops it cleanly |
+| Audit | Opt-in changes, runs that proposed or were blocked, approvals and rejections. Never raw project text |
+
+| Variable | Default | Description |
+|---|---|---|
+| `STEWARD_INTERVAL_SECONDS` | `300` | Time between cycles |
+| `STEWARD_MAX_TENANTS_PER_CYCLE` | `20` | Cap per cycle; least recently run first |
+| `STEWARD_MAX_PENDING_PER_TENANT` | `25` | Stop calling the model above this many unreviewed proposals |
+| `STEWARD_MAX_FAILURES` | `5` | Consecutive failures before a tenant is paused |
+| `STEWARD_LLM_ATTEMPTS` / `STEWARD_LLM_BACKOFF_SECONDS` | `3` / `2.0` | Provider retries and initial backoff |
+
 ## Testing
 
 ```bash
 pytest -q
 ```
 
-The suite (136 tests) needs a reachable PostgreSQL. Defaults: `postgres:postgres@localhost:5432`, database `saas_test`, created automatically. Override with `DATABASE_URL`, `MIGRATION_DATABASE_URL`, `APP_DB_PASSWORD` and `JWT_SECRET`.
+The suite (160 tests) needs a reachable PostgreSQL. Defaults: `postgres:postgres@localhost:5432`, database `saas_test`, created automatically. Override with `DATABASE_URL`, `MIGRATION_DATABASE_URL`, `APP_DB_PASSWORD` and `JWT_SECRET`.
 
 > Every run drops and rebuilds the schema of the test database using the real migrations. Never point the tests at a database whose data you want to keep.
 
@@ -278,10 +316,11 @@ python -m evals.run --e2e --write   # write evals/REPORT.md
 ```
 app/
   config.py db.py models.py security.py rbac.py deps.py schemas.py audit.py main.py
-  routers/            auth, tenants, users, projects, audit, agent
+  routers/            auth, tenants, users, projects, audit, agent, steward
+  steward/            scheduled worker: cycle, service, worker, healthcheck
   agent/              runner, tools, llm adapters, confirmation tokens
     guardrails/       normalize, injection, dlp, policy, config
-alembic/versions/     0001_initial_schema.py (schema, RLS policies, grants)
+alembic/versions/     0001_initial_schema.py (schema, RLS policies, grants), 0002_steward.py
 evals/                labelled sets (dev, held-out), detector eval, attack matrix, REPORT.md
 tests/                auth, isolation, rbac, migrations, guardrails, agent, evaluation floors
 nginx/                TLS, rate limits, security headers
@@ -291,6 +330,8 @@ Dockerfile  docker-compose.yml  .env.example  pyproject.toml  requirements*.txt
 
 ## Limitations
 
+- The steward uses the API's database role. Its tenant listing is gated by a session setting (like the login slug lookup), not by a separate role; production should give the worker its own role. It only proposes `update_project` style changes, and nothing it queues expires.
+- The steward worker has no admin UI: proposals are reviewed through the API.
 - The default agent model is a stand-in. The Anthropic adapter is unit-tested against a mocked HTTP transport only; test it with a real key before relying on it.
 - The injection detector is heuristic. It misses paraphrases, other languages, ROT13 and role-play framings, and it blocks text that merely quotes an attack phrase. Quarantined items are withheld from the assistant, not from the user.
 - Confirmation only helps if the user reads the prompt. It shows the exact action.
