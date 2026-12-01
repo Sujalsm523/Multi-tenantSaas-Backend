@@ -3,7 +3,7 @@ from sqlalchemy import text
 
 from app.config import get_settings
 from app.db import get_engine
-from app.routers import agent, audit, auth, projects, tenants, users
+from app.routers import agent, audit, auth, projects, steward, tenants, users
 
 
 def create_app() -> FastAPI:
@@ -17,7 +17,15 @@ def create_app() -> FastAPI:
         openapi_url=None if settings.is_production else "/openapi.json",
     )
 
-    for router in (auth.router, tenants.router, users.router, projects.router, audit.router, agent.router):
+    for router in (
+        auth.router,
+        tenants.router,
+        users.router,
+        projects.router,
+        audit.router,
+        agent.router,
+        steward.router,
+    ):
         app.include_router(router, prefix="/api/v1")
 
     @app.get("/health", tags=["ops"])

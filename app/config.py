@@ -36,6 +36,16 @@ class Settings(BaseSettings):
     guardrails_policy: bool = True
     guardrails_dlp: bool = True
 
+    # --- scheduled steward (app/steward): an unattended worker that PROPOSES changes for humans to approve
+    steward_interval_seconds: int = Field(300, ge=5)
+    steward_max_tenants_per_cycle: int = Field(20, ge=1)
+    steward_max_pending_per_tenant: int = Field(25, ge=1)  # stop calling the model once this many await review
+    steward_max_failures: int = Field(5, ge=1)  # consecutive failures before a tenant is paused
+    steward_llm_attempts: int = Field(3, ge=1)
+    steward_llm_backoff_seconds: float = Field(2.0, ge=0)
+    steward_allow_mock: bool = False  # the offline demo model may drive the steward only if this is set
+    steward_heartbeat_path: str = "/tmp/steward.heartbeat"
+
     @property
     def is_production(self) -> bool:
         return self.environment.lower() == "production"

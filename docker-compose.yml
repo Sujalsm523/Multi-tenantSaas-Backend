@@ -49,6 +49,37 @@ services:
     security_opt: ["no-new-privileges:true"]
     networks: [backend]
 
+  # Unattended worker: every STEWARD_INTERVAL_SECONDS it asks the guarded agent to review opted-in tenants'
+  # projects and queues what it wants to change as proposals. It never applies a change; a human approves.
+  steward:
+    build: .
+    command: ["python", "-m", "app.steward.worker"]
+    environment:
+      ENVIRONMENT: production
+      DATABASE_URL: postgresql+psycopg://saas_app:${APP_DB_PASSWORD}@db:5432/${POSTGRES_DB}
+      JWT_SECRET: ${JWT_SECRET}
+      LLM_PROVIDER: ${LLM_PROVIDER:-mock}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      ANTHROPIC_MODEL: ${ANTHROPIC_MODEL:-claude-haiku-5-5}
+      AGENT_ALLOWED_URL_HOSTS: ${AGENT_ALLOWED_URL_HOSTS:-}
+      STEWARD_INTERVAL_SECONDS: ${STEWARD_INTERVAL_SECONDS:-300}
+      STEWARD_ALLOW_MOCK: ${STEWARD_ALLOW_MOCK:-false}
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    healthcheck:  # replaces the image's HTTP check: the worker has no web server
+      test: ["CMD", "python", "-m", "app.steward.healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    read_only: true
+    tmpfs: [/tmp]  # the heartbeat file lives here
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    networks: [backend]
+
   nginx:
     image: nginx:1.27-alpine
     ports:

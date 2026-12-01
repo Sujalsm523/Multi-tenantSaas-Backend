@@ -162,7 +162,7 @@ class AgentRunner:
                     )
                 elif d.action == "confirm":
                     assert d.args is not None and d.spec is not None
-                    args = d.args.model_dump(mode="json")
+                    args = d.args.model_dump(mode="json", exclude_unset=True)  # keep only what the model set
                     token, _ = create_confirmation(self.ctx.user, call.name, args)
                     pending.append(PendingAction(call.name, args, f"{call.name} {json.dumps(args)}", token))
                     self._event("tool", "needs_confirmation", d.rule, call.name)
